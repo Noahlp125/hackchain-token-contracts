@@ -30,6 +30,13 @@ import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
  * HC-SRC-004 fix: rewardSchoolingDegree() y rewardTalentHired() exigen
  * RoleRegistry.isTalent() sobre el destinatario, igual que fundProject()
  * ya exigia Educador o Recruiter al sponsor.
+ *
+ * HC-SRC-009 fix: el primer reembolso cierra el proyecto y emite
+ * ProjectClosed. Un proyecto cerrado ya no puede repartir, y lo reembolsado
+ * se descuenta de su disponible en projectRefundedAmount. Como los tokens de
+ * todos los proyectos comparten el saldo del contrato, sin esto un proyecto
+ * reembolsado podia repartir los tokens de otro. Pasado el plazo se puede
+ * seguir repartiendo mientras nadie haya pedido el reembolso.
  */
 contract TalentBonuses is AccessControl, ReentrancyGuard {
     // --- Roles ---
@@ -71,6 +78,12 @@ contract TalentBonuses is AccessControl, ReentrancyGuard {
     // projectId => sponsor => ya reembolsado (evita doble refund)
     mapping(bytes32 => mapping(address => bool)) public refunded;
 
+    // projectId => total reembolsado a sus sponsors (HC-SRC-009)
+    mapping(bytes32 => uint256) public projectRefundedAmount;
+
+    // projectId => cerrado por el primer reembolso, ya no reparte (HC-SRC-009)
+    mapping(bytes32 => bool) public projectClosed;
+
     // projectId => address => es sponsor de este proyecto (para bloquear auto-pago)
     mapping(bytes32 => mapping(address => bool)) public isProjectSponsor;
 
@@ -94,6 +107,7 @@ contract TalentBonuses is AccessControl, ReentrancyGuard {
     error BatchTooLarge();
     error ProfileBlocked();
     error NotTalent();
+    error ProjectIsClosed();
 
     // --- Events ---
     event SchoolingDegreeRewarded(
@@ -121,6 +135,8 @@ contract TalentBonuses is AccessControl, ReentrancyGuard {
         address indexed sponsor,
         uint256 amount
     );
+    /// @dev Emitido una sola vez, con el primer reembolso del proyecto.
+    event ProjectClosed(bytes32 indexed projectId);
 
     // --- Constructor ---
     constructor(
@@ -238,12 +254,14 @@ contract TalentBonuses is AccessControl, ReentrancyGuard {
      * @notice Distribute funded tokens individually to Talents involved in a project.
      * @dev Rechaza si algun destinatario es tambien sponsor del mismo
      * proyecto (evita que alguien se financie y se pague a si mismo).
+     * Rechaza tambien un proyecto cerrado por un reembolso (HC-SRC-009).
      */
     function distributeToTalents(
         bytes32 projectId_,
         address[] calldata talents_,
         uint256[] calldata amounts_
     ) external onlyRole(ENFORCER_ROLE) nonReentrant {
+        if (projectClosed[projectId_]) revert ProjectIsClosed();
         if (talents_.length == 0) revert EmptyTalentsList();
         if (talents_.length > MAX_BATCH) revert BatchTooLarge();
         require(talents_.length == amounts_.length, "Arrays length mismatch");
@@ -277,7 +295,10 @@ contract TalentBonuses is AccessControl, ReentrancyGuard {
      * @notice Reembolsa a un sponsor su parte no distribuida de un
      * proyecto cuyo plazo de financiacion ya venció.
      * @dev Cada sponsor recupera proporcionalmente a lo no distribuido
-     * del total del proyecto sobre lo que el aporto.
+     * del total del proyecto sobre lo que el aporto. El primer reembolso
+     * cierra el proyecto. Desde ese momento lo aportado y lo distribuido ya
+     * no cambian, asi que todos los sponsors se calculan sobre las mismas
+     * cifras. El redondeo hacia abajo puede dejar unos wei en el proyecto.
      */
     function refundContribution(bytes32 projectId_) external nonReentrant {
         if (block.timestamp < projectFundingDeadline[projectId_])
@@ -297,6 +318,12 @@ contract TalentBonuses is AccessControl, ReentrancyGuard {
         if (refundAmount == 0) revert NothingToRefund();
 
         refunded[projectId_][msg.sender] = true;
+        projectRefundedAmount[projectId_] += refundAmount;
+
+        if (!projectClosed[projectId_]) {
+            projectClosed[projectId_] = true;
+            emit ProjectClosed(projectId_);
+        }
 
         bool success = hackToken.transfer(msg.sender, refundAmount);
         if (!success) revert TransferFailed();
@@ -319,6 +346,8 @@ contract TalentBonuses is AccessControl, ReentrancyGuard {
         return lastHiringRewardMonth[talent_];
     }
 
+    /// @dev remaining es lo que el proyecto aun tiene en el contrato: lo
+    /// aportado menos lo distribuido y lo reembolsado (HC-SRC-009).
     function getProjectFunding(
         bytes32 projectId_
     )
@@ -333,7 +362,7 @@ contract TalentBonuses is AccessControl, ReentrancyGuard {
     {
         funded = projectFundedAmount[projectId_];
         distributed = projectDistributedAmount[projectId_];
-        remaining = funded - distributed;
+        remaining = funded - distributed - projectRefundedAmount[projectId_];
         deadline = projectFundingDeadline[projectId_];
     }
 
